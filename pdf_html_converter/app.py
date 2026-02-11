@@ -1129,7 +1129,7 @@ TABLE_SETTINGS = {
     "min_words_vertical": 3,
     "min_words_horizontal": 1,
 }
-yolo_model = YOLO("yolov12l-doclaynet.pt")
+yolo_model = YOLO("C:/Users/SSN/Downloads/pdfhtmlcodex/pdf_html_converter/yolov12l-doclaynet.pt")
 
 print("YOLO Loaded")
 
@@ -1162,6 +1162,51 @@ def match_span_to_box(span_bbox, boxes, sx, sy):
         if x1 <= cx <= x2 and y1 <= cy <= y2:
             return str(b.get("class", "text")).lower()
     return "text"
+
+
+# PyMuPDF span font flags (from vars.html Font Properties)
+TEXT_FONT_ITALIC = 2
+TEXT_FONT_BOLD = 16
+
+
+def span_font_style(span, internal_font=""):
+    """
+    Return (is_bold, is_italic) from PyMuPDF span, using flags first then font name.
+    """
+    flags = span.get("flags", 0)
+    is_bold = bool(flags & TEXT_FONT_BOLD)
+    is_italic = bool(flags & TEXT_FONT_ITALIC)
+    if not is_bold and internal_font:
+        is_bold = "bold" in internal_font.lower()
+    if not is_italic and internal_font:
+        is_italic = "italic" in internal_font.lower() or "oblique" in internal_font.lower()
+    return is_bold, is_italic
+
+
+def span_color_hex(span):
+    """Return 6-digit hex color from span; handle 24- or 32-bit color."""
+    c = span.get("color", 0)
+    if isinstance(c, int):
+        c = c & 0xFFFFFF
+    return "#{:06x}".format(c)
+
+
+# Map data-type (layout_type) from YOLO to semantic HTML tag for converted output
+DATA_TYPE_TO_SEMANTIC_TAG = {
+    "title": "h1",
+    "section-header": "h2",
+    "text": "p",
+    "list": "li",
+    "list-item": "li",
+    "table": "div",
+    "figure": "div",
+}
+
+
+def get_semantic_tag_for_data_type(data_type):
+    """Return semantic HTML tag for a given data-type; default to 'p'."""
+    key = (data_type or "text").lower().strip().replace("_", "-")
+    return DATA_TYPE_TO_SEMANTIC_TAG.get(key, "p")
 
 
 def visualize_yolo_boxes(pil_img, boxes, save_path=None):
@@ -1391,6 +1436,11 @@ def extract_fonts_as_css(pdf_doc):
                     ).strip()
                     seen_fonts[internal_name] = normalized_display_name
 
+                    # Set font-weight/font-style in @font-face so browser uses correct variant
+                    fw = "700" if re.search(r'\bbold\b', internal_name, re.I) else "normal"
+                    fs = "italic" if re.search(r'\b(italic|oblique)\b', internal_name, re.I) else "normal"
+                    extra_descriptors = f"font-weight: {fw}; font-style: {fs};"
+
                     if isinstance(font_bytes, (bytes, bytearray)) and font_bytes:
                         mime_type = "font/woff" if ext.lower() == "woff" else "font/ttf"
                         b64_font = base64.b64encode(font_bytes).decode("utf-8")
@@ -1398,6 +1448,7 @@ def extract_fonts_as_css(pdf_doc):
                             @font-face {{
                                 font-family: '{normalized_display_name}';
                                 src: url(data:{mime_type};base64,{b64_font}) format('{ext.lower()}');
+                                {extra_descriptors}
                             }}
                         """)
                 except Exception as e:
@@ -1413,7 +1464,9 @@ def extract_table_cell_styling(page_mupdf, table_bbox, cell_bbox, font_name_map,
     cell_styles = []
 
     try:
-        blocks = page_mupdf.get_text("dict").get("blocks", [])
+        _dict_flags = getattr(fitz, "TEXTFLAGS_DICT", None) or 0
+        _style_flags = getattr(fitz, "TEXT_COLLECT_STYLES", 0)
+        blocks = page_mupdf.get_text("dict", flags=(_dict_flags | _style_flags)).get("blocks", [])
     except Exception as e:
         print(f"[Table style extraction warning] page {page_mupdf.number + 1}: {e}")
         return cell_styles
@@ -1445,12 +1498,13 @@ def extract_table_cell_styling(page_mupdf, table_bbox, cell_bbox, font_name_map,
                     norm_name = re.sub(r'[, \-](bold|italic|oblique)', '', internal_font, flags=re.IGNORECASE).strip()
                     font_family = font_name_map.get(norm_name, norm_name)
 
+                is_bold, is_italic = span_font_style(span, internal_font)
                 cell_styles.append({
                     "font_family": font_family,
                     "font_size": round(span.get("size", 12) * scale, 1),
-                    "font_color": "#{:06x}".format(span.get("color", 0)),
-                    "is_bold": "bold" in internal_font.lower(),
-                    "is_italic": "italic" in internal_font.lower() or "oblique" in internal_font.lower(),
+                    "font_color": span_color_hex(span),
+                    "is_bold": is_bold,
+                    "is_italic": is_italic,
                 })
 
     return cell_styles
@@ -1617,8 +1671,10 @@ def convert_pdf_with_progress(filename, job_id):
                         return True
                 return False
 
-            # Find max text width for padding calc
-            blocks = page_mupdf.get_text("dict")["blocks"]
+            # Find max text width for padding calc; TEXT_COLLECT_STYLES helps detect fake/simulated bold
+            _dict_flags = getattr(fitz, "TEXTFLAGS_DICT", None) or 0
+            _style_flags = getattr(fitz, "TEXT_COLLECT_STYLES", 0)
+            blocks = page_mupdf.get_text("dict", flags=(_dict_flags | _style_flags))["blocks"]
             max_text_width = 0
             for block in blocks:
                 if block["type"] != 0:
@@ -1629,70 +1685,73 @@ def convert_pdf_with_progress(filename, job_id):
                         if text_width > max_text_width:
                             max_text_width = text_width
 
-            # Text extraction with real fonts
+            # Text extraction: one element per block (paragraph), not per line/span
+            LEFT_PADDING = 0.8
+            RIGHT_PADDING = max(1.0, (page_width - max_text_width) * scale / 50)
+
             for block in blocks:
                 if block["type"] != 0:
                     continue
+                block_bbox = block.get("bbox", (0, 0, 0, 0))
+                bx0, by0, bx1, by1 = block_bbox
+                line_texts = []
+                first_span_data = None
+                layout_type = "text"
+
                 for line in block["lines"]:
+                    line_parts = []
                     for span in line["spans"]:
                         x0, y0, x1, y1 = span["bbox"]
                         if is_within_table(x0, y0, x1, y1):
                             continue
-                        layout_type = match_span_to_box(
-                            span["bbox"],
-                            yolo_boxes,
-                            sx,
-                            sy
-                        )
-
-                        text = html.escape(span["text"])
-                        if not text.strip():
+                        raw = span.get("text", "")
+                        if not raw.strip():
                             continue
-
-                        font_size = round(span["size"] * scale, 1)
-                        font_color = "#{:06x}".format(span["color"])
-
-                        internal_font = span.get("font", "Arial")
-
-                        # Match to extracted font map considering original/raw names
-                        font_family = font_name_map.get(internal_font, internal_font)
-
-                        # As a backup, also try the normalized name in map
-                        if not font_name_map.get(internal_font, None):
-                            norm_name = re.sub(r'[, \-](bold|italic|oblique)', '', internal_font,
-                                               flags=re.IGNORECASE).strip()
-                            font_family = font_name_map.get(norm_name, norm_name)
-
-                        # Now use font_family for CSS
-
-                        # Detect bold/italic from original internal name
-                        is_bold = "bold" in internal_font.lower()
-                        is_italic = "italic" in internal_font.lower() or "oblique" in internal_font.lower()
-
-                        LEFT_PADDING = 0.8
-                        RIGHT_PADDING = max(1.0, (page_width - max_text_width) * scale / 50)
-                        left = round(x0 * scale, 1) + LEFT_PADDING
-                        right = round((page_width - x1) * scale, 1) + RIGHT_PADDING
-
-                        # Preserve URLs inside text
+                        lt = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
+                        text = html.escape(raw)
                         text = re.sub(r'(https?://[^\s<]+)', r'<a href="\1" target="_blank">\1</a>', text)
+                        line_parts.append(text)
+                        if first_span_data is None:
+                            layout_type = lt
+                            font_size = round(span["size"] * scale, 1)
+                            font_color = span_color_hex(span)
+                            internal_font = span.get("font", "Arial")
+                            font_family = font_name_map.get(internal_font, internal_font)
+                            if not font_name_map.get(internal_font, None):
+                                norm_name = re.sub(r'[, \-](bold|italic|oblique)', '', internal_font,
+                                                   flags=re.IGNORECASE).strip()
+                                font_family = font_name_map.get(norm_name, norm_name)
+                            is_bold, is_italic = span_font_style(span, internal_font)
+                            first_span_data = (font_size, font_color, font_family, is_bold, is_italic)
+                    if line_parts:
+                        line_texts.append("".join(line_parts))
 
-                        style = (
-                            f"top: {round(y0 * scale, 1)}px; "
-                            f"left: {left}px; right: {right}px; "
-                            f"font-size: {font_size:.2f}px; "
-                            f"color: {font_color}; "
-                            f"font-family: '{font_family}', Arial, sans-serif; "
-                            f"{'font-weight: bold;' if is_bold else ''}"
-                            f"{'font-style: italic;' if is_italic else ''}"
-                            f"white-space: pre;"
-                        )
+                if not line_texts or first_span_data is None:
+                    continue
 
-                        elements.append(
-                            f'<div class="positioned-text" '
-                            f'data-type="{layout_type}" '
-                            f'style="{style}">{text}</div>'
-                        )
+                full_text = "\n".join(line_texts)
+                font_size, font_color, font_family, is_bold, is_italic = first_span_data
+                left = round(bx0 * scale, 1) + LEFT_PADDING
+                right = round((page_width - bx1) * scale, 1) + RIGHT_PADDING
+                top = round(by0 * scale, 1)
+
+                weight_style = "font-weight: 700; " if is_bold else ""
+                slant_style = "font-style: italic; " if is_italic else ""
+                style = (
+                    f"top: {top}px; "
+                    f"left: {left}px; right: {right}px; "
+                    f"font-size: {font_size:.2f}px; "
+                    f"color: {font_color}; "
+                    f"font-family: '{font_family}', Arial, sans-serif; "
+                    f"{weight_style}{slant_style}"
+                    f"white-space: pre-wrap;"
+                )
+                tag = get_semantic_tag_for_data_type(layout_type)
+                elements.append(
+                    f'<{tag} class="positioned-text" '
+                    f'data-type="{layout_type}" '
+                    f'style="{style}">{full_text}</{tag}>'
+                )
 
             # Images
             for img_index, img in enumerate(page_mupdf.get_images(full=True)):
@@ -1820,7 +1879,7 @@ def convert_pdf_with_progress(filename, job_id):
                                 ]
 
                                 if primary_style['is_bold']:
-                                    style_parts.append("font-weight: bold")
+                                    style_parts.append("font-weight: 700")
                                 if primary_style['is_italic']:
                                     style_parts.append("font-style: italic")
 
@@ -1945,6 +2004,7 @@ def convert_pdf_with_progress(filename, job_id):
                 }}
                 .positioned-text {{
                     position: absolute;
+                    margin: 0;
                     white-space: pre;
                     text-decoration: none;
                     z-index: 2;
@@ -2047,6 +2107,7 @@ def convert_pdf_with_progress(filename, job_id):
                         }}
                         .positioned-text {{
                             position: absolute;
+                            margin: 0;
                             white-space: pre;
                             text-decoration: none;
                         }}
