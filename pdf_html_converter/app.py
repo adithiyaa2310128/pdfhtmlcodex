@@ -1191,13 +1191,20 @@ def span_color_hex(span):
     return "#{:06x}".format(c)
 
 
-# Map data-type (layout_type) from YOLO to semantic HTML tag for converted output
+# Map data-type (layout_type) from YOLO to semantic HTML tag for converted output.
+# NOTE:
+# - We deliberately **avoid** emitting bare <li> elements here because each text
+#   span is absolutely positioned and not grouped into proper <ul>/<ol> lists.
+#   Standalone <li> tags (without a wrapping list) produce invalid HTML and
+#   render with inconsistent bullets / alignment across browsers.
+# - Instead we keep list content as block-level paragraphs and preserve any
+#   bullet glyphs that were present in the original PDF text itself.
 DATA_TYPE_TO_SEMANTIC_TAG = {
     "title": "h1",
     "section-header": "h2",
     "text": "p",
-    "list": "li",
-    "list-item": "li",
+    "list": "p",        # was "li"
+    "list-item": "p",   # was "li"
     "table": "div",
     "figure": "div",
 }
@@ -1671,87 +1678,75 @@ def convert_pdf_with_progress(filename, job_id):
                         return True
                 return False
 
-            # Find max text width for padding calc; TEXT_COLLECT_STYLES helps detect fake/simulated bold
+            # Extract text spans with pixel-perfect placement.
+            # Important: pixel-perfect rendering requires 1 element per span using bbox left/top/width/height.
             _dict_flags = getattr(fitz, "TEXTFLAGS_DICT", None) or 0
             _style_flags = getattr(fitz, "TEXT_COLLECT_STYLES", 0)
             blocks = page_mupdf.get_text("dict", flags=(_dict_flags | _style_flags))["blocks"]
-            max_text_width = 0
-            for block in blocks:
-                if block["type"] != 0:
-                    continue
-                for line in block["lines"]:
-                    for span in line["spans"]:
-                        text_width = span["bbox"][2] - span["bbox"][0]
-                        if text_width > max_text_width:
-                            max_text_width = text_width
-
-            # Text extraction: one element per block (paragraph), not per line/span
-            LEFT_PADDING = 0.8
-            RIGHT_PADDING = max(1.0, (page_width - max_text_width) * scale / 50)
 
             for block in blocks:
                 if block["type"] != 0:
                     continue
-                block_bbox = block.get("bbox", (0, 0, 0, 0))
-                bx0, by0, bx1, by1 = block_bbox
-                line_texts = []
-                first_span_data = None
-                layout_type = "text"
-
-                for line in block["lines"]:
-                    line_parts = []
-                    for span in line["spans"]:
-                        x0, y0, x1, y1 = span["bbox"]
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        x0, y0, x1, y1 = span.get("bbox", (0, 0, 0, 0))
                         if is_within_table(x0, y0, x1, y1):
                             continue
+
                         raw = span.get("text", "")
                         if not raw.strip():
                             continue
-                        lt = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
+
+                        layout_type = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
+                        tag = get_semantic_tag_for_data_type(layout_type)
+
                         text = html.escape(raw)
-                        text = re.sub(r'(https?://[^\s<]+)', r'<a href="\1" target="_blank">\1</a>', text)
-                        line_parts.append(text)
-                        if first_span_data is None:
-                            layout_type = lt
-                            font_size = round(span["size"] * scale, 1)
-                            font_color = span_color_hex(span)
-                            internal_font = span.get("font", "Arial")
-                            font_family = font_name_map.get(internal_font, internal_font)
-                            if not font_name_map.get(internal_font, None):
-                                norm_name = re.sub(r'[, \-](bold|italic|oblique)', '', internal_font,
-                                                   flags=re.IGNORECASE).strip()
-                                font_family = font_name_map.get(norm_name, norm_name)
-                            is_bold, is_italic = span_font_style(span, internal_font)
-                            first_span_data = (font_size, font_color, font_family, is_bold, is_italic)
-                    if line_parts:
-                        line_texts.append("".join(line_parts))
+                        text = re.sub(
+                            r'(https?://[^\s<]+)',
+                            r'<a href="\1" target="_blank">\1</a>',
+                            text
+                        )
 
-                if not line_texts or first_span_data is None:
-                    continue
+                        font_size = round(span.get("size", 12) * scale, 1)
+                        font_color = span_color_hex(span)
 
-                full_text = "\n".join(line_texts)
-                font_size, font_color, font_family, is_bold, is_italic = first_span_data
-                left = round(bx0 * scale, 1) + LEFT_PADDING
-                right = round((page_width - bx1) * scale, 1) + RIGHT_PADDING
-                top = round(by0 * scale, 1)
+                        internal_font = span.get("font", "Arial")
+                        font_family = font_name_map.get(internal_font, internal_font)
+                        if not font_name_map.get(internal_font, None):
+                            norm_name = re.sub(
+                                r'[, \-](bold|italic|oblique)',
+                                '',
+                                internal_font,
+                                flags=re.IGNORECASE
+                            ).strip()
+                            font_family = font_name_map.get(norm_name, norm_name)
 
-                weight_style = "font-weight: 700; " if is_bold else ""
-                slant_style = "font-style: italic; " if is_italic else ""
-                style = (
-                    f"top: {top}px; "
-                    f"left: {left}px; right: {right}px; "
-                    f"font-size: {font_size:.2f}px; "
-                    f"color: {font_color}; "
-                    f"font-family: '{font_family}', Arial, sans-serif; "
-                    f"{weight_style}{slant_style}"
-                    f"white-space: pre-wrap;"
-                )
-                tag = get_semantic_tag_for_data_type(layout_type)
-                elements.append(
-                    f'<{tag} class="positioned-text" '
-                    f'data-type="{layout_type}" '
-                    f'style="{style}">{full_text}</{tag}>'
-                )
+                        is_bold, is_italic = span_font_style(span, internal_font)
+                        weight_style = "font-weight: 700; " if is_bold else ""
+                        slant_style = "font-style: italic; " if is_italic else ""
+
+                        left = round(x0 * scale, 2)
+                        top = round(y0 * scale, 2)
+                        width = max(0.0, round((x1 - x0) * scale, 2))
+                        height = max(0.0, round((y1 - y0) * scale, 2))
+
+                        style = (
+                            f"top: {top}px; left: {left}px; "
+                            f"width: {width}px; height: {height}px; "
+                            f"margin: 0; padding: 0; "
+                            f"font-size: {font_size:.2f}px; "
+                            f"line-height: 1; "
+                            f"color: {font_color}; "
+                            f"font-family: '{font_family}', Arial, sans-serif; "
+                            f"{weight_style}{slant_style}"
+                            f"white-space: pre;"
+                        )
+
+                        elements.append(
+                            f'<{tag} class="positioned-text" '
+                            f'data-type="{layout_type}" '
+                            f'style="{style}">{text}</{tag}>'
+                        )
 
             # Images
             for img_index, img in enumerate(page_mupdf.get_images(full=True)):
