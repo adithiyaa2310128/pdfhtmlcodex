@@ -1192,22 +1192,31 @@ def span_color_hex(span):
 
 
 # Map data-type (layout_type) from YOLO to semantic HTML tag for converted output.
-# NOTE:
-# - We deliberately **avoid** emitting bare <li> elements here because each text
-#   span is absolutely positioned and not grouped into proper <ul>/<ol> lists.
-#   Standalone <li> tags (without a wrapping list) produce invalid HTML and
-#   render with inconsistent bullets / alignment across browsers.
-# - Instead we keep list content as block-level paragraphs and preserve any
-#   bullet glyphs that were present in the original PDF text itself.
+# NOTE: We emit bare <li> elements (without <ul> wrappers) for list-item spans.
+# Browsers render these acceptably; bullets are stripped from text to avoid duplicates.
 DATA_TYPE_TO_SEMANTIC_TAG = {
     "title": "h1",
     "section-header": "h2",
     "text": "p",
-    "list": "p",        # was "li"
-    "list-item": "p",   # was "li"
+    "list": "li",
+    "list-item": "li",
     "table": "div",
     "figure": "div",
 }
+
+# Bullet/marker chars to strip from <li> content (avoid double bullets: CSS + PDF text)
+_BULLET_PATTERN = re.compile(
+    r"^[\u2022\u2023\u2043\u2219\u22C5\u25AA\u25AB\u25CF\u25E6\u25CB\-\*•▪●◦oO]\s*"
+)
+_NUMBERED_PREFIX = re.compile(r"^(\d+|[a-zA-Z])[\.\)]\s*")
+
+
+def strip_bullet_from_li(text):
+    """Remove leading bullet/marker from list item text to avoid duplicate bullets."""
+    t = (text or "").strip()
+    t = _BULLET_PATTERN.sub("", t)
+    t = _NUMBERED_PREFIX.sub("", t)
+    return t.strip()
 
 
 def get_semantic_tag_for_data_type(data_type):
@@ -1700,6 +1709,12 @@ def convert_pdf_with_progress(filename, job_id):
                         layout_type = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
                         tag = get_semantic_tag_for_data_type(layout_type)
 
+                        # Strip leading bullets from list items to avoid double bullets
+                        if tag == "li":
+                            raw = strip_bullet_from_li(raw)
+                            if not raw.strip():
+                                continue
+
                         text = html.escape(raw)
                         text = re.sub(
                             r'(https?://[^\s<]+)',
@@ -1730,6 +1745,13 @@ def convert_pdf_with_progress(filename, job_id):
                         width = max(0.0, round((x1 - x0) * scale, 2))
                         height = max(0.0, round((y1 - y0) * scale, 2))
 
+                        li_extra = ""
+                        if tag == "li":
+                            li_extra = (
+                                "list-style-type: disc; "
+                                "list-style-position: inside; "
+                                "display: list-item; "
+                            )
                         style = (
                             f"top: {top}px; left: {left}px; "
                             f"width: {width}px; height: {height}px; "
@@ -1739,6 +1761,7 @@ def convert_pdf_with_progress(filename, job_id):
                             f"color: {font_color}; "
                             f"font-family: '{font_family}', Arial, sans-serif; "
                             f"{weight_style}{slant_style}"
+                            f"{li_extra}"
                             f"white-space: pre;"
                         )
 
@@ -1894,7 +1917,8 @@ def convert_pdf_with_progress(filename, job_id):
 
                 elements.append(f"""
                     <div style="position: absolute; top: {top_scaled}px; left: {left_scaled}px;
-                                width: {width}px; height: {height}px; z-index: 10;">
+                                width: {width}px; height: {height}px; z-index: 20;
+                                background: #fff; padding: 8px; box-sizing: border-box;">
                         {table_html}
                     </div>
                 """)
