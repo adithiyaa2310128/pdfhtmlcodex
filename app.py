@@ -1,4 +1,4 @@
-# from flask import Flask, request, render_template_string, render_template, jsonify
+# from flask import Flask, request, render_template_string, render_template, jsonify, send_file
 # import fitz  # PyMuPDF
 # import pdfplumber
 # import os
@@ -1095,12 +1095,14 @@ from flask import Flask, request, render_template_string, render_template, jsoni
 import fitz  # PyMuPDF
 import pdfplumber
 import os
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 import html
 import re
 import time
 import base64
 import threading
 import uuid
+
 from validation import validate_pdf
 from io import BytesIO
 from fontTools.ttLib import TTFont
@@ -1111,6 +1113,7 @@ import shutil
 from PIL import Image
 from ultralytics import YOLO
 from icon_extractor import extract_icons_from_pdf
+from excel_exporter import extract_bescom_to_excel
 
 # =====================================================
 # CONFIG
@@ -1122,10 +1125,10 @@ TARGET_WIDTH = 960
 TABLE_SETTINGS = {
     "vertical_strategy": "lines",
     "horizontal_strategy": "lines",
-    "intersection_tolerance": 5,
-    "join_tolerance": 5,
-    "snap_tolerance": 3,
-    "edge_min_length": 20,
+    "intersection_tolerance": 3,
+    "join_tolerance": 3,
+    "snap_tolerance": 2,
+    "edge_min_length": 30,
     "min_words_vertical": 3,
     "min_words_horizontal": 1,
 }
@@ -1191,7 +1194,9 @@ def span_color_hex(span):
     return "#{:06x}".format(c)
 
 
-# Map data-type (layout_type) from YOLO to semantic HTML tag for converted output
+# Map data-type (layout_type) from YOLO to semantic HTML tag for converted output.
+# NOTE: We emit bare <li> elements (without <ul> wrappers) for list-item spans.
+# Browsers render these acceptably; bullets are stripped from text to avoid duplicates.
 DATA_TYPE_TO_SEMANTIC_TAG = {
     "title": "h1",
     "section-header": "h2",
@@ -1201,6 +1206,20 @@ DATA_TYPE_TO_SEMANTIC_TAG = {
     "table": "div",
     "figure": "div",
 }
+
+# Bullet/marker chars to strip from <li> content (avoid double bullets: CSS + PDF text)
+_BULLET_PATTERN = re.compile(
+    r"^[\u2022\u2023\u2043\u2219\u22C5\u25AA\u25AB\u25CF\u25E6\u25CB\-\*•▪●◦oO]\s*"
+)
+_NUMBERED_PREFIX = re.compile(r"^(\d+|[a-zA-Z])[\.\)]\s*")
+
+
+def strip_bullet_from_li(text):
+    """Remove leading bullet/marker from list item text to avoid duplicate bullets."""
+    t = (text or "").strip()
+    t = _BULLET_PATTERN.sub("", t)
+    t = _NUMBERED_PREFIX.sub("", t)
+    return t.strip()
 
 
 def get_semantic_tag_for_data_type(data_type):
@@ -1261,10 +1280,38 @@ def rgb_tuple_to_hex(rgb):
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def strip_watermark_images(page):
+    """
+    Remove images that cover more than 50% of the page area — these are
+    almost certainly background graphics or watermark overlays, not content
+    images. Small images (QR codes, logos, diagrams) are left intact.
+    Returns the list of xrefs that were removed.
+    """
+    page_area = page.rect.width * page.rect.height
+    if page_area <= 0:
+        return []
+
+    removed = []
+    for img in page.get_images(full=True):
+        xref = img[0]
+        try:
+            rects = page.get_image_rects(xref)
+            for rect in rects:
+                img_area = max(0, rect.x1 - rect.x0) * max(0, rect.y1 - rect.y0)
+                if img_area / page_area > 0.50:
+                    page.delete_image(xref)
+                    removed.append(xref)
+                    break  # xref removed, move to next image
+        except Exception as e:
+            print(f"[Watermark removal warning] xref {xref}: {e}")
+    return removed
+
+
 def extract_background_shapes(page, scale):
     """
     Extract filled vector drawings from the page so background colors/design
     are preserved behind semantic text/image elements.
+    Dark fills covering large areas are skipped to prevent the HTML going black.
     """
     background_elements = []
     page_bg_color = None
@@ -1299,6 +1346,22 @@ def extract_background_shapes(page, scale):
 
         area_ratio = area / page_area
 
+        # Compute brightness to decide how to treat large fills
+        r_val, g_val, b_val = [
+            max(0, min(255, int(round(c * 255)))) for c in fill[:3]
+        ]
+        brightness = (r_val + g_val + b_val) / 3  # 0–255
+
+        # Large fills (>30% of page) are handled specially:
+        #  - Very light ones (brightness >= 220) become the page background color.
+        #  - Dark or saturated ones are skipped — they would overlay all content.
+        if area_ratio > 0.30:
+            if brightness >= 220 and page_bg_color is None:
+                page_bg_color = fill_color
+            # Never emit large fills as positioned divs — skip either way
+            continue
+
+        # Use very large light fills as page-level background color
         if area_ratio >= 0.80 and page_bg_color is None:
             page_bg_color = fill_color
 
@@ -1571,6 +1634,93 @@ def is_semantic_table_candidate(table_data):
     return True
 
 
+def deduplicate_tables(tables):
+    """
+    Remove tables whose bounding box overlaps another table by more than 40%
+    of the smaller table's area. Keeps the table that appears first (top-most)
+    when there is a conflict, effectively discarding the redundant duplicate.
+    """
+    if not tables:
+        return tables
+
+    kept = []
+    for i, t in enumerate(tables):
+        ax0, ay0, ax1, ay1 = t.bbox
+        a_area = max(0, ax1 - ax0) * max(0, ay1 - ay0)
+        if a_area <= 0:
+            kept.append(t)
+            continue
+
+        dominated = False
+        for j, other in enumerate(kept):
+            bx0, by0, bx1, by1 = other.bbox
+            b_area = max(0, bx1 - bx0) * max(0, by1 - by0)
+
+            ix0 = max(ax0, bx0)
+            iy0 = max(ay0, by0)
+            ix1 = min(ax1, bx1)
+            iy1 = min(ay1, by1)
+            inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+
+            if inter <= 0:
+                continue
+
+            # If the new table overlaps >40% of the smaller of the two areas, skip it
+            smaller = min(a_area, b_area)
+            if inter / smaller > 0.40:
+                dominated = True
+                break
+
+        if not dominated:
+            kept.append(t)
+
+    return kept
+
+
+def extract_cell_bg_color(page_drawings, cell_bbox, page_area):
+    """
+    Given a list of pre-extracted page drawings and a cell bounding box,
+    return the hex fill color of the largest filled rectangle that overlaps
+    the cell by at least 30% of the cell's area. Returns None if not found.
+    """
+    cx0, cy0, cx1, cy1 = cell_bbox
+    cell_area = max(0, cx1 - cx0) * max(0, cy1 - cy0)
+    if cell_area <= 0:
+        return None
+
+    best_color = None
+    best_overlap = 0.0
+
+    for drawing in page_drawings:
+        rect = drawing.get("rect")
+        fill = drawing.get("fill")
+        fill_opacity = drawing.get("fill_opacity", 1)
+
+        if not rect or fill is None or fill_opacity <= 0:
+            continue
+
+        # Skip near-white fills (background noise)
+        r, g, b = [max(0, min(255, int(round(c * 255)))) for c in fill[:3]]
+        if r >= 250 and g >= 250 and b >= 250:
+            continue
+
+        ix0 = max(cx0, rect.x0)
+        iy0 = max(cy0, rect.y0)
+        ix1 = min(cx1, rect.x1)
+        iy1 = min(cy1, rect.y1)
+        inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+
+        if inter <= 0:
+            continue
+
+        overlap_ratio = inter / cell_area
+        if overlap_ratio >= 0.30 and overlap_ratio > best_overlap:
+            best_overlap = overlap_ratio
+            best_color = f"#{r:02x}{g:02x}{b:02x}"
+
+    return best_color
+
+
 # ---------- PDF CONVERSION ----------
 def convert_pdf_with_progress(filename, job_id):
     try:
@@ -1615,6 +1765,10 @@ def convert_pdf_with_progress(filename, job_id):
             page_width = page_mupdf.rect.width
             page_height = page_mupdf.rect.height
             scale = 1.0
+            # Remove full-page watermark images before any processing
+            removed_xrefs = strip_watermark_images(page_mupdf)
+            if removed_xrefs:
+                print(f"[Page {page_num+1}] Stripped {len(removed_xrefs)} watermark image(s): xrefs {removed_xrefs}")
             page_bg_color, background_elements = extract_background_shapes(page_mupdf, scale)
             elements = list(background_elements)
             # ---- YOLO layout detection (NEW) ----
@@ -1641,17 +1795,30 @@ def convert_pdf_with_progress(filename, job_id):
 
             # Detect tables
             detected_tables = page_plumber.find_tables(table_settings=TABLE_SETTINGS)
+            # Pre-filter semantic candidates, then deduplicate overlapping bboxes
+            semantic_tables = [
+                t for t in detected_tables
+                if (lambda d: d and is_semantic_table_candidate(d))(t.extract())
+            ]
+            deduped_tables = deduplicate_tables(semantic_tables)
+
             valid_tables = []
             table_bboxes = []
             table_data_map = {}
 
-            for table in detected_tables:
+            for table in deduped_tables:
                 table_data = table.extract()
-                if not table_data or not is_semantic_table_candidate(table_data):
+                if not table_data:
                     continue
                 valid_tables.append(table)
                 table_bboxes.append(table.bbox)
                 table_data_map[id(table)] = table_data
+
+            # Pre-fetch page drawings once per page for cell background extraction
+            try:
+                page_drawings = page_mupdf.get_drawings()
+            except Exception:
+                page_drawings = []
 
             def is_within_table(x0, y0, x1, y1):
                 span_area = max(0, (x1 - x0)) * max(0, (y1 - y0))
@@ -1671,107 +1838,115 @@ def convert_pdf_with_progress(filename, job_id):
                         return True
                 return False
 
-            # Find max text width for padding calc; TEXT_COLLECT_STYLES helps detect fake/simulated bold
+            # Extract text spans with pixel-perfect placement.
+            # Important: pixel-perfect rendering requires 1 element per span using bbox left/top/width/height.
             _dict_flags = getattr(fitz, "TEXTFLAGS_DICT", None) or 0
             _style_flags = getattr(fitz, "TEXT_COLLECT_STYLES", 0)
             blocks = page_mupdf.get_text("dict", flags=(_dict_flags | _style_flags))["blocks"]
-            max_text_width = 0
-            for block in blocks:
-                if block["type"] != 0:
-                    continue
-                for line in block["lines"]:
-                    for span in line["spans"]:
-                        text_width = span["bbox"][2] - span["bbox"][0]
-                        if text_width > max_text_width:
-                            max_text_width = text_width
-
-            # Text extraction: one element per block (paragraph), not per line/span
-            LEFT_PADDING = 0.8
-            RIGHT_PADDING = max(1.0, (page_width - max_text_width) * scale / 50)
 
             for block in blocks:
                 if block["type"] != 0:
                     continue
-                block_bbox = block.get("bbox", (0, 0, 0, 0))
-                bx0, by0, bx1, by1 = block_bbox
-                line_texts = []
-                first_span_data = None
-                layout_type = "text"
-
-                for line in block["lines"]:
-                    line_parts = []
-                    for span in line["spans"]:
-                        x0, y0, x1, y1 = span["bbox"]
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        x0, y0, x1, y1 = span.get("bbox", (0, 0, 0, 0))
                         if is_within_table(x0, y0, x1, y1):
                             continue
+
                         raw = span.get("text", "")
                         if not raw.strip():
                             continue
-                        lt = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
+
+                        layout_type = match_span_to_box(span["bbox"], yolo_boxes, sx, sy)
+                        tag = get_semantic_tag_for_data_type(layout_type)
+
+                        # Strip leading bullets from list items to avoid double bullets
+                        if tag == "li":
+                            raw = strip_bullet_from_li(raw)
+                            if not raw.strip():
+                                continue
+
                         text = html.escape(raw)
-                        text = re.sub(r'(https?://[^\s<]+)', r'<a href="\1" target="_blank">\1</a>', text)
-                        line_parts.append(text)
-                        if first_span_data is None:
-                            layout_type = lt
-                            font_size = round(span["size"] * scale, 1)
-                            font_color = span_color_hex(span)
-                            internal_font = span.get("font", "Arial")
-                            font_family = font_name_map.get(internal_font, internal_font)
-                            if not font_name_map.get(internal_font, None):
-                                norm_name = re.sub(r'[, \-](bold|italic|oblique)', '', internal_font,
-                                                   flags=re.IGNORECASE).strip()
-                                font_family = font_name_map.get(norm_name, norm_name)
-                            is_bold, is_italic = span_font_style(span, internal_font)
-                            first_span_data = (font_size, font_color, font_family, is_bold, is_italic)
-                    if line_parts:
-                        line_texts.append("".join(line_parts))
+                        text = re.sub(
+                            r'(https?://[^\s<]+)',
+                            r'<a href="\1" target="_blank">\1</a>',
+                            text
+                        )
 
-                if not line_texts or first_span_data is None:
-                    continue
+                        font_size = round(span.get("size", 12) * scale, 1)
+                        font_color = span_color_hex(span)
 
-                full_text = "\n".join(line_texts)
-                font_size, font_color, font_family, is_bold, is_italic = first_span_data
-                left = round(bx0 * scale, 1) + LEFT_PADDING
-                right = round((page_width - bx1) * scale, 1) + RIGHT_PADDING
-                top = round(by0 * scale, 1)
+                        internal_font = span.get("font", "Arial")
+                        font_family = font_name_map.get(internal_font, internal_font)
+                        if not font_name_map.get(internal_font, None):
+                            norm_name = re.sub(
+                                r'[, \-](bold|italic|oblique)',
+                                '',
+                                internal_font,
+                                flags=re.IGNORECASE
+                            ).strip()
+                            font_family = font_name_map.get(norm_name, norm_name)
 
-                weight_style = "font-weight: 700; " if is_bold else ""
-                slant_style = "font-style: italic; " if is_italic else ""
-                style = (
-                    f"top: {top}px; "
-                    f"left: {left}px; right: {right}px; "
-                    f"font-size: {font_size:.2f}px; "
-                    f"color: {font_color}; "
-                    f"font-family: '{font_family}', Arial, sans-serif; "
-                    f"{weight_style}{slant_style}"
-                    f"white-space: pre-wrap;"
-                )
-                tag = get_semantic_tag_for_data_type(layout_type)
-                elements.append(
-                    f'<{tag} class="positioned-text" '
-                    f'data-type="{layout_type}" '
-                    f'style="{style}">{full_text}</{tag}>'
-                )
+                        is_bold, is_italic = span_font_style(span, internal_font)
+                        weight_style = "font-weight: 700; " if is_bold else ""
+                        slant_style = "font-style: italic; " if is_italic else ""
+
+                        left = round(x0 * scale, 2)
+                        top = round(y0 * scale, 2)
+                        width = max(0.0, round((x1 - x0) * scale, 2))
+                        height = max(0.0, round((y1 - y0) * scale, 2))
+
+                        li_extra = ""
+                        if tag == "li":
+                            li_extra = (
+                                "list-style-type: disc; "
+                                "list-style-position: inside; "
+                                "display: list-item; "
+                            )
+                        style = (
+                            f"top: {top}px; left: {left}px; "
+                            f"width: {width}px; height: {height}px; "
+                            f"margin: 0; padding: 0; "
+                            f"font-size: {font_size:.2f}px; "
+                            f"line-height: 1; "
+                            f"color: {font_color}; "
+                            f"font-family: '{font_family}', Arial, sans-serif; "
+                            f"{weight_style}{slant_style}"
+                            f"{li_extra}"
+                            f"white-space: pre;"
+                        )
+
+                        elements.append(
+                            f'<{tag} class="positioned-text" '
+                            f'data-type="{layout_type}" '
+                            f'style="{style}">{text}</{tag}>'
+                        )
 
             # Images
             for img_index, img in enumerate(page_mupdf.get_images(full=True)):
-                xref = img[0]
-                pix = fitz.Pixmap(pdf_doc, xref)
-                if pix.n >= 5:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-                img_bytes = pix.tobytes("png")
-                img_base64 = base64.b64encode(img_bytes).decode('utf-8')
-                rects = page_mupdf.get_image_rects(xref)
-                for rect in rects:
-                    left = round(rect.x0 * scale, 1)
-                    top = round(rect.y0 * scale, 1)
-                    width = round((rect.x1 - rect.x0) * scale, 1)
-                    height = round((rect.y1 - rect.y0) * scale, 1)
-                    elements.append(f'''
-                        <div class="positioned-image" style="top: {top}px; left: {left}px; width: {width}px; height: {height}px;">
-                            <img src="data:image/png;base64,{img_base64}" style="width: 100%; height: 100%; object-fit: contain;">
-                        </div>
-                    ''')
+                try:
+                    xref = img[0]
+                    pix = fitz.Pixmap(pdf_doc, xref)
+                    # Convert any colorspace that is not plain sRGB to RGB.
+                    # pix.n >= 5 only catches CMYK+alpha; plain CMYK has n=4
+                    # and indexed/ICC colorspaces also fail tobytes("png").
+                    if pix.colorspace and pix.colorspace != fitz.csRGB:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    img_bytes = pix.tobytes("png")
+                    img_base64 = base64.b64encode(img_bytes).decode('utf-8')
+                    rects = page_mupdf.get_image_rects(xref)
+                    for rect in rects:
+                        left = round(rect.x0 * scale, 1)
+                        top = round(rect.y0 * scale, 1)
+                        width = round((rect.x1 - rect.x0) * scale, 1)
+                        height = round((rect.y1 - rect.y0) * scale, 1)
+                        elements.append(f'''
+                            <div class="positioned-image" style="top: {top}px; left: {left}px; width: {width}px; height: {height}px;">
+                                <img src="data:image/png;base64,{img_base64}" style="width: 100%; height: 100%; object-fit: contain;">
+                            </div>
+                        ''')
+                except Exception as img_err:
+                    print(f"[Image extraction warning] page {page_num+1}, img {img_index}: {img_err}")
 
             for table in valid_tables:
                 if not table.cells:
@@ -1839,16 +2014,21 @@ def convert_pdf_with_progress(filename, job_id):
                             page_mupdf, table.bbox, cell_bbox, font_name_map, scale
                         )
 
+                        # Extract cell background color from vector drawings
+                        page_area = page_mupdf.rect.width * page_mupdf.rect.height
+                        cell_bg = extract_cell_bg_color(page_drawings, cell_bbox, page_area)
+
                         grid[row_idx][col_idx] = {
                             'content': format_table_cell_text(cell or ""),
                             'rowspan': rowspan if rowspan > 1 else None,
                             'colspan': colspan if colspan > 1 else None,
-                            'styles': cell_styles
+                            'styles': cell_styles,
+                            'bg_color': cell_bg,
                         }
                         col_idx += colspan
 
                 # Build enhanced table HTML with styling
-                table_html = '<table style="border-collapse: collapse; width: 100%; height: 100%;">'
+                table_html = '<table style="border-collapse: collapse; width: 100%; height: auto;">'
                 for r_idx in range(rows):
                     table_html += "<tr>"
                     for c_idx in range(cols):
@@ -1865,6 +2045,9 @@ def convert_pdf_with_progress(filename, job_id):
                             # Build cell styling from extracted font information
                             cell_styles = cell.get('styles', [])
                             primary_style = pick_primary_table_style(cell_styles)
+                            cell_bg = cell.get('bg_color')
+                            bg_part = f"background-color: {cell_bg}" if cell_bg else ""
+
                             if primary_style:
                                 style_parts = [
                                     "border: 1px solid #000",
@@ -1882,14 +2065,17 @@ def convert_pdf_with_progress(filename, job_id):
                                     style_parts.append("font-weight: 700")
                                 if primary_style['is_italic']:
                                     style_parts.append("font-style: italic")
+                                if bg_part:
+                                    style_parts.append(bg_part)
 
                                 cell_style = "; ".join(style_parts)
                             else:
                                 # Fallback styling
-                                cell_style = (
+                                base = (
                                     "border: 1px solid #000; padding: 4px; vertical-align: top; "
                                     "font-size: 12px; line-height: 1.25; white-space: normal; word-break: break-word"
                                 )
+                                cell_style = base + ("; " + bg_part if bg_part else "")
 
                             table_html += f'<td{attributes} style="{cell_style}">{cell["content"]}</td>'
                         else:
@@ -1899,7 +2085,8 @@ def convert_pdf_with_progress(filename, job_id):
 
                 elements.append(f"""
                     <div style="position: absolute; top: {top_scaled}px; left: {left_scaled}px;
-                                width: {width}px; height: {height}px; z-index: 10;">
+                                width: {width}px; min-height: {height}px; z-index: 20;
+                                background: #fff; overflow: hidden; box-sizing: border-box;">
                         {table_html}
                     </div>
                 """)
@@ -2062,7 +2249,8 @@ def convert_pdf_with_progress(filename, job_id):
                 <b>Conversion time:</b> {conversion_time} seconds |
                 <b>Render time:</b> <span id="render-time">...</span> |
                 <b>Pages:</b> {total_pages} |
-                <b>Icons detected:</b> {len(conversion_progress.get(job_id, {}).get('icons', []))}
+                <b>Icons detected:</b> {len(conversion_progress.get(job_id, {}).get('icons', []))} |
+                <a href="/download_excel/{job_id}" target="_blank" style="color: #27ae60; font-weight: bold; text-decoration: none;">[Download Excel]</a>
             </div>
             <div class="comparison-container">
                 <div class="pdf-panel">
@@ -2267,6 +2455,16 @@ def edit_html(job_id):
         html_content = f"<!-- File not found: {html_file} -->\n<!DOCTYPE html>\n<html>\n<head>\n    <title>File Not Found</title>\n</head>\n<body>\n    <h1>HTML file not found</h1>\n    <p>The file {html_file} does not exist. Make sure the PDF conversion completed successfully.</p>\n    <p><a href='/'>← Back to Upload</a></p>\n</body>\n</html>"
 
     return render_template('editor.html', job_id=job_id, html_content=html_content)
+
+
+@app.route('/download_excel/<job_id>')
+def download_excel(job_id):
+    try:
+        excel_path = extract_bescom_to_excel(job_id)
+        from flask import send_file
+        return send_file(excel_path, as_attachment=True, download_name=f"BESCOM_Bill_{job_id}.xlsx")
+    except Exception as e:
+        return f"Error generating Excel: {str(e)}", 500
 
 
 # Add this route to help debug file locations

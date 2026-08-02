@@ -1,0 +1,6 @@
+Flask
+PyMuPDF
+pdfplumber
+beautifulsoup4
+Pillow
+ultralytics

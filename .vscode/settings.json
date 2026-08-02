@@ -1,0 +1,5 @@
+{
+    "python.analysis.extraPaths": [
+        "./pdf_html_converter"
+    ]
+}
